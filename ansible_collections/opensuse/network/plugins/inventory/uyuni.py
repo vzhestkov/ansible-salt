@@ -60,10 +60,32 @@ DOCUMENTATION = """
             description: Whether to validate the TLS certificate of the Uyuni Server.
             type: bool
             default: true
+        store_session:
+            description:
+                - Store the session cookie (C(pxt-session-cookie)) received on the successful authentication
+                  and reuse it on the next runs, so the user name and the password are not needed again.
+                - The user name and the password are used only if there is no stored session or the server
+                  rejects it with the authentication error.
+                - When disabled, the session is closed with C(auth/logout) after the data is fetched.
+            type: bool
+            default: true
+        session_file:
+            description:
+                - Path to the file where the session cookie is stored. The file is created readable only by the owner.
+                - Defaults to a file in C(~/.ansible/uyuni_sessions) named after the hash of the O(url).
+            type: path
+            env:
+              - name: UYUNI_SESSION_FILE
         timeout:
             description: Timeout in seconds for the API requests.
             type: int
             default: 60
+        threads:
+            description:
+                - Number of parallel threads used to request C(system/getCustomValues) for the systems.
+                - Set to C(1) to request the systems sequentially.
+            type: int
+            default: 10
         custom_key:
             description: Key of the custom info value holding the comma separated list of the Ansible groups.
             type: str
@@ -92,6 +114,8 @@ cache_timeout: 3600
 
 
 import getpass
+import hashlib
+import json
 import keyword
 import os
 import re
@@ -99,6 +123,7 @@ import requests
 import stat
 import sys
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 
 from ansible.errors import AnsibleError
 from ansible.module_utils.common.text.converters import to_native
@@ -108,6 +133,12 @@ from urllib3.exceptions import InsecureRequestWarning
 
 # Ansible group names: letters, digits and underscores, not starting with a digit
 VALID_GROUP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+SESSION_COOKIE = "pxt-session-cookie"
+
+
+class UyuniAuthError(AnsibleError):
+    """The server rejected the credentials or the session."""
 
 
 class InventoryModule(BaseInventoryPlugin, Cacheable):
@@ -141,6 +172,11 @@ class InventoryModule(BaseInventoryPlugin, Cacheable):
             data = resp.json()
         except ValueError:
             data = {}
+        if resp.status_code == 401:
+            raise UyuniAuthError(
+                f"Uyuni API call {path} failed (HTTP 401): "
+                f"{data.get('message') or resp.reason}"
+            )
         if resp.status_code != 200 or not data.get("success"):
             raise AnsibleError(
                 f"Uyuni API call {path} failed (HTTP {resp.status_code}): "
@@ -209,23 +245,50 @@ class InventoryModule(BaseInventoryPlugin, Cacheable):
             )
         return getpass.getpass("Uyuni password: ")
 
-    def _fetch_data(self):
-        """Query the Uyuni Server, return {minion_id: {"system_id": id, "groups": [...]}}."""
-        url = self.get_option("url").rstrip("/")
-        if not url.startswith(("http://", "https://")):
-            raise AnsibleError("Option 'url' must start with http:// or https://")
-        if not url.endswith("/rhn/manager/api"):
-            url += "/rhn/manager/api"
-        self._base_url = url
+    def _session_path(self):
+        path = self.get_option("session_file")
+        if path:
+            return path
+        digest = hashlib.sha256(self._base_url.encode()).hexdigest()[:16]
+        return os.path.join(
+            os.path.expanduser("~/.ansible/uyuni_sessions"), f"{digest}.json"
+        )
 
-        custom_key = self.get_option("custom_key")
-        systems = {}
+    def _load_session(self):
+        """Return the stored session cookie value for the current URL or None."""
+        try:
+            with open(self._session_path(), "r") as fd:
+                data = json.load(fd)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("url") != self._base_url:
+            return None
+        return data.get("cookie") or None
 
+    def _save_session(self, cookie):
+        path = self._session_path()
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                json.dump({"url": self._base_url, "cookie": cookie}, fh)
+            os.replace(tmp, path)
+        except OSError as exc:
+            self.display.warning(
+                f"Unable to store the Uyuni session in {path}: {to_native(exc)}"
+            )
+
+    def _drop_session(self):
+        try:
+            os.unlink(self._session_path())
+        except OSError:
+            pass
+
+    def _login(self, http):
+        """Authenticate with the username and password, store the session cookie."""
         username = self._get_username()
         password = self._get_password()
-
-        # The session cookie returned by auth/login is kept by the requests session
-        http = requests.Session()
         self._api(
             http,
             "POST",
@@ -235,38 +298,95 @@ class InventoryModule(BaseInventoryPlugin, Cacheable):
                 "password": password,
             },
         )
+        if self.get_option("store_session"):
+            cookie = http.cookies.get(SESSION_COOKIE)
+            if cookie:
+                self._save_session(cookie)
+
+    def _query_systems(self, http):
+        custom_key = self.get_option("custom_key")
+        systems = {}
+        minion_map = self._api(http, "GET", "system/getMinionIdMap")
+        items = sorted(minion_map.items())
+
+        def get_custom_values(item):
+            # Errors are returned (not raised) so they are reported from the main thread
+            try:
+                return self._api(
+                    http, "GET", "system/getCustomValues", params={"sid": item[1]}
+                )
+            except UyuniAuthError:
+                raise
+            except AnsibleError as exc:
+                return exc
+
+        threads = max(1, min(self.get_option("threads"), len(items)))
+        if threads == 1:
+            results = map(get_custom_values, items)
+            executor = None
+        else:
+            executor = ThreadPoolExecutor(max_workers=threads)
+            results = executor.map(get_custom_values, items)
 
         try:
-            minion_map = self._api(http, "GET", "system/getMinionIdMap")
-
-            for minion_id, system_id in sorted(minion_map.items()):
-                try:
-                    custom_values = self._api(
-                        http, "GET", "system/getCustomValues", params={"sid": system_id}
-                    )
-                except AnsibleError as exc:
+            for (minion_id, system_id), custom_values in zip(items, results):
+                if isinstance(custom_values, AnsibleError):
                     self.display.warning(
                         f"Unable to get custom values of the system {minion_id} "
-                        f"({system_id}): {to_native(exc)}"
+                        f"({system_id}): {to_native(custom_values)}"
                     )
                     continue
-
-                value = (custom_values or {}).get(custom_key)
-                if value is None or not str(value).strip():
-                    continue
-
-                systems[minion_id] = {
-                    "system_id": system_id,
-                    "groups": self.parse_groups(value),
-                }
+                self._add_system(
+                    systems, minion_id, system_id, custom_values, custom_key
+                )
         finally:
-            try:
-                self._api(http, "POST", "auth/logout")
-            except Exception:
-                pass
-            http.close()
-
+            if executor is not None:
+                # Do not wait for the queued requests if aborting on an error
+                executor.shutdown(wait=True, cancel_futures=True)
         return systems
+
+    def _add_system(self, systems, minion_id, system_id, custom_values, custom_key):
+        value = (custom_values or {}).get(custom_key)
+        if value is None or not str(value).strip():
+            return
+
+        systems[minion_id] = {
+            "system_id": system_id,
+            "groups": self.parse_groups(value),
+        }
+
+    def _fetch_data(self):
+        """Query the Uyuni Server, return {minion_id: {"system_id": id, "groups": [...]}}."""
+        url = self.get_option("url").rstrip("/")
+        if not url.startswith(("http://", "https://")):
+            raise AnsibleError("Option 'url' must start with http:// or https://")
+        if not url.endswith("/rhn/manager/api"):
+            url += "/rhn/manager/api"
+        self._base_url = url
+
+        store_session = self.get_option("store_session")
+        http = requests.Session()
+        try:
+            if store_session:
+                cookie = self._load_session()
+                if cookie:
+                    # Reuse the stored session, credentials are asked only if it is rejected
+                    http.cookies.set(SESSION_COOKIE, cookie)
+                    try:
+                        return self._query_systems(http)
+                    except UyuniAuthError:
+                        self._drop_session()
+                        http.cookies.clear()
+
+            self._login(http)
+            return self._query_systems(http)
+        finally:
+            if not store_session:
+                try:
+                    self._api(http, "POST", "auth/logout")
+                except Exception:
+                    pass
+            http.close()
 
     def parse(self, inventory, loader, path, cache=True):
         super(InventoryModule, self).parse(inventory, loader, path, cache)
