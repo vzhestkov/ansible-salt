@@ -55,38 +55,50 @@ enable_plugins = suse.network.salt
 enable_plugins = suse.network.salt
 ```
 
-Configuration of `salt-master` should be extended to use [Connection plugin](#connection-plugin):
+The connection plugin (`opensuse.network.salt`) has its own configuration, the `ansible_connector`
+section of the `salt-master` config is not used anymore. It is set in `ansible.cfg`, environment variables
+(`ANSIBLE_SALT_<OPTION>`) or inventory variables (`ansible_salt_<option>`).
 
-Example of [`/etc/salt/master.d/ansible-connector.conf`](config-examples/etc/salt/master.d/ansible-connector.conf):
+Example:
 ```
-ansible_connector:
-  file_root: /srv/salt
-  temp_dir: .actmp
-  compress: True
-  chunk_size: 100000
-
-# Setting `file_recv` to `True` could significantly improve the speed
+[salt_connection]
+file_root = /srv/salt
+#file_env = ansible
+temp_dir = .actmp
+#temp_owner = salt
+#temp_group = salt
+#temp_mode = 0640
+compress = true
+chunk_size = 100000
+# Setting `file_recv` to `true` could significantly improve the speed
 # of getting the file from the remote clients, but could have security implication.
-#file_recv: True
+# It requires `file_recv: True` in the salt-master config.
+#file_recv = true
 ```
 
-`ansible_connector` parameters description:
-`file_root` is used for temporary files which should be pulled by the minions
+Parameters description:
+`file_root` (required) is the root directory of the Salt file environment used for temporary files
+    which should be pulled by the minions.
 
-`temp_dir` is the name of the directory used by `suse.network.salt` connection plugin
-    to store the temporary files for the minions. The names of these files are random.
-    The files are exposed only for short intervals of time, and deleted
-    as soon asretrived by the targeted minion.
-    The directory must have the permission allowing `salt` user to create files there.
+`file_env` (optional) enforces using the specified Salt file environment instead of `base`.
+    `file_root` must point to the root of this environment.
 
-`compress` is used to enforce using `gzip` compression on transferring the files.
-    This parameter affects transferring files in both directions.
-    It's recommended to set it to `True` in case if mostly text files are transferred.
-    In case of getting large binary files with Ansible it's better to set `False`.
+`temp_dir` is the name of the directory inside `file_root` used to store the temporary files for the minions.
+    The names of these files are random. The files are exposed only for short intervals of time,
+    and deleted as soon as retrieved by the targeted minion.
 
-`chunk_size` (default: 100000) could be used to adjust the size of the chunk,
-    which is used on transferring large files from the client to the server,
-    but only in case of `file_recv` is set to `False` (default for salt-master).
+`temp_owner`, `temp_group` (optional) are the owner and the group (name or numeric id)
+    enforced for the temporary files created in `temp_dir`.
+
+`temp_mode` (optional) is the octal permissions mode enforced for the temporary files, for example `0640`.
+
+`compress` enforces `gzip` compression on transferring the files in both directions.
+
+`chunk_size` (default: 100000) is the chunk size used on transferring large files from the client,
+    only when `file_recv` is `false`.
+
+`master_config` (optional) is the path to the salt-master config used only to connect to the master
+    (default: `/etc/salt/master`). `cache_dir` (optional) overrides `cachedir` of that config.
 
 Ansible groups can be populated using `nodegroups` specified in the `salt-master` config.
 
