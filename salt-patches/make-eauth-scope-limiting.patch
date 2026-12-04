@@ -1,0 +1,112 @@
+commit 5bbf5681db2a43165d34681c0eea330631b1fe31
+Author: Victor Zhestkov <vzhestkov@gmail.com>
+Date:   Wed Dec 2 13:04:57 2026 +0100
+
+    Add limit_user_acl_tgt_scope option to hide minions not allowed by user ACL
+    
+    When enabled, a command from an eauth or token user is sent only to the
+    minions matching the target which are allowed by the user's ACL, instead
+    of failing with an authorization error because of one disallowed minion.
+
+diff --git a/salt/config/__init__.py b/salt/config/__init__.py
+index a328feeaeec..a4c49b7379e 100644
+--- a/salt/config/__init__.py
++++ b/salt/config/__init__.py
+@@ -665,6 +665,8 @@ VALID_OPTS = immutabletypes.freeze(
+         "permissive_acl": bool,
+         # Optionally enables keeping the calculated user's auth list in the token file.
+         "keep_acl_in_token": bool,
++        # Limit the target of eauth/token users to the minions allowed by their ACL
++        "limit_user_acl_tgt_scope": bool,
+         # Auth subsystem module to use to get authorized access list for a user. By default it's the
+         # same module used for external authentication.
+         "eauth_acl_module": str,
+@@ -1470,6 +1472,7 @@ DEFAULT_MASTER_OPTS = immutabletypes.freeze(
+         "token_expire_user_override": False,
+         "permissive_acl": False,
+         "keep_acl_in_token": False,
++        "limit_user_acl_tgt_scope": False,
+         "eauth_acl_module": "",
+         "eauth_tokens": "localfs",
+         "extension_modules": os.path.join(salt.syspaths.CACHE_DIR, "master", "extmods"),
+diff --git a/salt/master.py b/salt/master.py
+index b9f009a0285..5b09d1ee25d 100644
+--- a/salt/master.py
++++ b/salt/master.py
+@@ -2228,6 +2228,26 @@ class ClearFuncs(TransportMethods):
+                     {**clear_load, **err}, tagify([clear_load["jid"], "error"], "job")
+                 )
+             return err
++        # Hide the minions the user has no ACL for instead of refusing the
++        # whole request
++        if (
++            self.opts.get("limit_user_acl_tgt_scope")
++            and auth_type != "user"
++            and auth_list
++            and minions
++            and syndic_auth_list is None
++        ):
++            allowed_minions = self.ckminions.limit_minions_to_acl(
++                auth_list, clear_load["fun"], clear_load["arg"], minions
++            )
++            if allowed_minions and allowed_minions != set(minions):
++                log.debug(
++                    "Limiting the target of %s user to the minions allowed by ACL",
++                    auth_type,
++                )
++                minions = sorted(allowed_minions)
++                clear_load["tgt"] = minions
++                clear_load["tgt_type"] = "list"
+         # All Token, Eauth, and non-root users must pass the authorization check
+         if auth_type != "user" or (auth_type == "user" and auth_list):
+             # Authorize the request
+diff --git a/salt/utils/minions.py b/salt/utils/minions.py
+index 082b6985225..60e830bbca9 100644
+--- a/salt/utils/minions.py
++++ b/salt/utils/minions.py
+@@ -971,6 +971,45 @@ class CkMinions:
+             return False
+         return False
+ 
++    def limit_minions_to_acl(self, auth_list, funs, args, minions):
++        """
++        Return the subset of ``minions`` the ``auth_list`` allows to run
++        ``funs`` on. Minions not covered by the ``auth_list`` are dropped
++        instead of failing the whole authorization.
++        """
++        if not isinstance(funs, list):
++            funs = [funs]
++            args = [args]
++        minions = set(minions)
++        allowed = set()
++        try:
++            for num, fun in enumerate(funs):
++                fun_allowed = set()
++                fun_args = args[num]
++                fun_kwargs = fun_args[-1] if fun_args else None
++                if isinstance(fun_kwargs, dict) and "__kwarg__" in fun_kwargs:
++                    fun_args = list(fun_args)[:-1]
++                else:
++                    fun_kwargs = None
++                for ind in auth_list:
++                    if isinstance(ind, str):
++                        if self.match_check(ind, fun):
++                            fun_allowed = set(minions)
++                            break
++                    elif isinstance(ind, dict):
++                        if len(ind) != 1:
++                            continue
++                        valid = next(iter(ind.keys()))
++                        if self.__fun_check(ind[valid], fun, fun_args, fun_kwargs):
++                            v_minions = self.check_minions(valid, "compound")
++                            fun_allowed.update(
++                                minions.intersection(v_minions.get("minions", []))
++                            )
++                allowed = fun_allowed if num == 0 else allowed & fun_allowed
++        except TypeError:
++            return set()
++        return allowed
++
+     def fill_auth_list_from_groups(self, auth_provider, user_groups, auth_list):
+         """
+         Returns a list of authorisation matchers that a user is eligible for.
