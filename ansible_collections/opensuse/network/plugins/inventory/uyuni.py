@@ -76,6 +76,21 @@ DOCUMENTATION = """
             type: path
             env:
               - name: UYUNI_SESSION_FILE
+        store_credentials:
+            description:
+                - Store the user name and the password accepted by the server on the successful authentication,
+                  so they can be reused by the C(opensuse.network.salt) connection plugin (eauth).
+                - The file is created readable only by the owner, the directory is accessible only by the owner.
+            type: bool
+            default: true
+        credentials_file:
+            description:
+                - Path to the file where the credentials are stored, see O(store_credentials).
+                - The same default is used by the C(opensuse.network.salt) connection plugin.
+            type: path
+            default: ~/.ansible/uyuni_credentials.json
+            env:
+              - name: UYUNI_CREDENTIALS_FILE
         timeout:
             description: Timeout in seconds for the API requests.
             type: int
@@ -90,6 +105,12 @@ DOCUMENTATION = """
             description: Key of the custom info value holding the comma separated list of the Ansible groups.
             type: str
             default: ansible-group
+        ansible_interpreter_python_fallback:
+            description:
+                - List of the possible Python interpreters.
+                - If set, it is assigned to the C(ansible_interpreter_python_fallback) variable of the C(all) group.
+            type: list
+            elements: str
     extends_documentation_fragment:
         - inventory_cache
     requirements:
@@ -106,6 +127,9 @@ username: ansible
 # password is read from the file, if neither password nor password_file is set it is asked at runtime
 password_file: ~/.uyuni_password
 validate_certs: true
+ansible_interpreter_python_fallback:
+  - /usr/bin/python3.11
+  - /usr/bin/python3
 cache: true
 cache_plugin: jsonfile
 cache_connection: /tmp/uyuni_inventory_cache
@@ -285,6 +309,21 @@ class InventoryModule(BaseInventoryPlugin, Cacheable):
         except OSError:
             pass
 
+    def _save_credentials(self, username, password):
+        """Store the accepted credentials readable only by the owner."""
+        path = self.get_option("credentials_file")
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                json.dump({"username": username, "password": password}, fh)
+            os.replace(tmp, path)
+        except OSError as exc:
+            self.display.warning(
+                f"Unable to store the Uyuni credentials in {path}: {to_native(exc)}"
+            )
+
     def _login(self, http):
         """Authenticate with the username and password, store the session cookie."""
         username = self._get_username()
@@ -298,6 +337,8 @@ class InventoryModule(BaseInventoryPlugin, Cacheable):
                 "password": password,
             },
         )
+        if self.get_option("store_credentials"):
+            self._save_credentials(username, password)
         if self.get_option("store_session"):
             cookie = http.cookies.get(SESSION_COOKIE)
             if cookie:
@@ -411,6 +452,14 @@ class InventoryModule(BaseInventoryPlugin, Cacheable):
 
         if update_cache:
             self._cache[cache_key] = systems
+
+        python_fallback = self.get_option("ansible_interpreter_python_fallback")
+        if python_fallback:
+            self.inventory.set_variable(
+                "all",
+                "ansible_interpreter_python_fallback",
+                python_fallback,
+            )
 
         for minion_id, info in systems.items():
             self.inventory.add_host(minion_id)
